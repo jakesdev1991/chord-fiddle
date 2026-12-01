@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Compose Material3 themes in Kotlin code; the Activity only needs a
+         plain framework NoActionBar base theme (no MDC dependency). -->
+    <style name="Theme.ChordFiddle" parent="android:Theme.Material.NoActionBar" />
+</resources>

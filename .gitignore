@@ -1,0 +1,16 @@
+# Gradle / Android build output
+.gradle/
+build/
+app/build/
+out/
+# Local machine config (SDK path etc.)
+local.properties
+# IDE
+.idea/
+*.iml
+# OS cruft
+.DS_Store
+# Signing — never commit keys
+*.keystore
+*.jks
+key.properties
