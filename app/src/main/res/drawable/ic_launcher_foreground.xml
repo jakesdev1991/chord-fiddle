@@ -1,0 +1,16 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Eighth note: stem, flag, and a tilted head. Off-white on transparent. -->
+    <path
+        android:fillColor="#FFFDF7"
+        android:pathData="M64,20 h8 v44 h-8 Z" />
+    <path
+        android:fillColor="#FFFDF7"
+        android:pathData="M72,20 q24,5 20,36 q-10,-17 -20,-17 Z" />
+    <path
+        android:fillColor="#FFFDF7"
+        android:pathData="M30,64 a15,11.5 -15 1,0 30,0 a15,11.5 -15 1,0 -30,0 Z" />
+</vector>

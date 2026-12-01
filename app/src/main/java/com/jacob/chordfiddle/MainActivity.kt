@@ -1,153 +1,280 @@
 package com.jacob.chordfiddle
 
+import android.Manifest
 import android.content.Context
-import android.media.MediaPlayer
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.Surface
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
-import androidx.compose.ui.graphics.nativeCanvas
-import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.util.concurrent.Executors
-
-enum class Instrument { GUITAR, FIDDLE }
+import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
 
-    private var mediaPlayer: MediaPlayer? = null
     private val worker = Executors.newSingleThreadExecutor()
-    @Volatile private var progressRunning = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val initialUri: Uri? = try {
+            if (intent?.action == Intent.ACTION_VIEW) intent.data else null
+        } catch (e: Exception) {
+            null
+        }
         setContent {
-            MaterialTheme {
-                Surface(modifier = Modifier.fillMaxSize()) {
-                    ChordFiddleApp()
-                }
-            }
+            // Theme is applied inside ChordFiddleApp so the Settings tab can
+            // change it live (it owns the themeSetting state).
+            ChordFiddleApp(initialUri = initialUri)
         }
     }
 
     override fun onDestroy() {
-        progressRunning = false
-        mediaPlayer?.release()
-        mediaPlayer = null
         worker.shutdownNow()
         super.onDestroy()
     }
 
+    private fun displayNameFor(uri: Uri): String {
+        return try {
+            contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (index >= 0 && cursor.moveToFirst()) cursor.getString(index) ?: uri.lastPathSegment ?: "audio file"
+                else uri.lastPathSegment ?: "audio file"
+            } ?: uri.lastPathSegment ?: "audio file"
+        } catch (e: Exception) {
+            uri.lastPathSegment ?: "audio file"
+        }
+    }
+
     @Composable
-    private fun ChordFiddleApp() {
+    private fun ChordFiddleApp(initialUri: Uri?) {
+        val context: Context = this
+        val prefs = remember { getSharedPreferences("chordfiddle_prefs", Context.MODE_PRIVATE) }
+
+        // Settings (persisted)
+        var instrument by remember {
+            mutableStateOf(
+                try { Instrument.valueOf(prefs.getString("instrument", "GUITAR") ?: "GUITAR") }
+                catch (e: Exception) { Instrument.GUITAR }
+            )
+        }
+        var tuningIndex by remember { mutableIntStateOf(prefs.getInt("tuningIndex", 0)) }
+        var leftHanded by remember { mutableStateOf(prefs.getBoolean("leftHanded", false)) }
+        var themeSetting by remember { mutableStateOf(prefs.getString("theme", "System") ?: "System") }
+        var checkedLessons by remember { mutableStateOf(prefs.getStringSet("checkedLessons", emptySet())?.toSet() ?: emptySet()) }
+
+        fun saveSettings() {
+            prefs.edit()
+                .putString("instrument", instrument.name)
+                .putInt("tuningIndex", tuningIndex)
+                .putBoolean("leftHanded", leftHanded)
+                .putString("theme", themeSetting)
+                .putStringSet("checkedLessons", checkedLessons)
+                .apply()
+        }
+
+        // Song / playback state
         var fileName by remember { mutableStateOf<String?>(null) }
-        var status by remember { mutableStateOf("Load an MP3 to detect its chords.") }
+        var status by remember { mutableStateOf("Load an MP3 to detect its chords — or try a demo song.") }
         var analyzing by remember { mutableStateOf(false) }
         var segments by remember { mutableStateOf<List<ChordSegment>>(emptyList()) }
-        var instrument by remember { mutableStateOf(Instrument.GUITAR) }
-        var selectedIndex by remember { mutableIntStateOf(-1) }
         var isPlaying by remember { mutableStateOf(false) }
         var positionMs by remember { mutableLongStateOf(0L) }
         var durationMs by remember { mutableLongStateOf(0L) }
+        var speed by remember { mutableFloatStateOf(1.0f) }
+        var loopEnabled by remember { mutableStateOf(false) }
+        var loopStartMs by remember { mutableLongStateOf(-1L) }
+        var loopEndMs by remember { mutableLongStateOf(-1L) }
+        var capo by remember { mutableIntStateOf(0) }
+        var transpose by remember { mutableIntStateOf(0) }
+        var keyLabel by remember { mutableStateOf("Unknown") }
+        var bpm by remember { mutableStateOf(0.0) }
+        var currentUri by remember { mutableStateOf<Uri?>(null) }
+        var currentFile by remember { mutableStateOf<java.io.File?>(null) }
+        var currentIsDemo by remember { mutableStateOf(false) }
+        var currentDemo by remember { mutableStateOf<DemoSongs.DemoSong?>(null) }
+        var currentSongId by remember { mutableStateOf<String?>(null) }
 
-        fun currentChord(): ChordSegment? {
-            if (segments.isEmpty()) return null
-            val posSec = positionMs / 1000.0
-            val idx = segments.indexOfFirst { posSec >= it.startSec && posSec < it.endSec }
-            val i = if (idx >= 0) idx else segments.lastIndex
-            if (selectedIndex != i) selectedIndex = i
-            return segments[i]
+        // Demo playback state
+        var demoPlayer by remember { mutableStateOf<ChordSynth.ProgressionPlayer?>(null) }
+        var demoElapsedMs by remember { mutableLongStateOf(0L) }
+        var demoStartWall by remember { mutableLongStateOf(0L) }
+
+        // Learn-tab progression player
+        var learnPlayer by remember { mutableStateOf<ChordSynth.ProgressionPlayer?>(null) }
+        var learnPlaying by remember { mutableStateOf(false) }
+        var learnChord by remember { mutableStateOf<String?>(null) }
+
+        // Library
+        var librarySongs by remember { mutableStateOf(SongLibrary.load(context)) }
+        fun refreshLibrary() {
+            librarySongs = SongLibrary.load(context)
         }
 
-        fun startProgressLoop() {
-            progressRunning = true
-            worker.execute {
-                while (progressRunning) {
-                    val mp = mediaPlayer
-                    if (mp != null && mp.isPlaying) {
-                        val pos = mp.currentPosition.toLong()
-                        runOnUiThread { positionMs = pos }
+        // Mic permission
+        var micGranted by remember {
+            mutableStateOf(
+                checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            )
+        }
+        val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            micGranted = granted
+        }
+
+        // Player controller (callbacks write to the Compose state above)
+        val player = remember {
+            PlayerController(
+                onPosition = { pos -> positionMs = pos },
+                onPlaying = { playing -> isPlaying = playing },
+                onDuration = { dur -> durationMs = dur },
+                onCompletion = { isPlaying = false }
+            )
+        }
+        DisposableEffect(player) {
+            onDispose { player.release() }
+        }
+
+        fun stopDemo() {
+            demoPlayer?.stop()
+            demoPlayer = null
+            learnPlayer?.stop()
+            learnPlayer = null
+            learnPlaying = false
+            learnChord = null
+        }
+
+        fun stopAllPlayback() {
+            player.pause()
+            stopDemo()
+            isPlaying = false
+        }
+
+        // Demo position polling
+        LaunchedEffect(isPlaying, currentIsDemo) {
+            if (isPlaying && currentIsDemo) {
+                while (isPlaying) {
+                    val elapsed = demoElapsedMs + (System.currentTimeMillis() - demoStartWall)
+                    positionMs = elapsed.coerceAtMost(durationMs)
+                    if (elapsed >= durationMs) {
+                        isPlaying = false
+                        demoElapsedMs = durationMs
+                        demoPlayer?.stop()
+                        demoPlayer = null
+                        break
                     }
-                    try { Thread.sleep(200) } catch (e: InterruptedException) { break }
+                    delay(200)
                 }
             }
         }
 
-        fun loadFile(uri: Uri) {
-            val ctx: Context = this
-            fileName = uri.lastPathSegment ?: "audio file"
+        fun startDemoFrom(startMs: Long) {
+            val demo = currentDemo ?: return
+            stopDemo()
+            player.pause()
+            demoElapsedMs = startMs
+            demoStartWall = System.currentTimeMillis()
+            // Find the chord index to start from.
+            val startSec = startMs / 1000.0
+            val idx = segments.indexOfFirst { startSec >= it.startSec && startSec < it.endSec }
+            val startIndex = if (idx >= 0) idx else 0
+            val remaining = demo.chords.drop(startIndex.coerceAtLeast(0))
+            if (remaining.isEmpty()) {
+                isPlaying = false
+                return
+            }
+            isPlaying = true
+            demoPlayer = ChordSynth.playProgression(
+                chords = remaining,
+                bpm = demo.bpm,
+                beatsPerChord = demo.beatsPerChord,
+                onChord = { _, _ -> }
+            )
+        }
+
+        fun loadDemo(demo: DemoSongs.DemoSong) {
+            stopAllPlayback()
+            currentIsDemo = true
+            currentDemo = demo
+            currentUri = null
+            currentFile = null
+            currentSongId = null
+            fileName = "${demo.title} (demo)"
+            segments = demo.toSegments()
+            durationMs = (demo.durationSec() * 1000).toLong()
+            keyLabel = demo.key
+            bpm = demo.bpm.toDouble()
+            capo = 0
+            transpose = 0
+            positionMs = 0
+            demoElapsedMs = 0
+            status = "Demo: ${demo.description} Press Play to hear it with chords."
+            startDemoFrom(0)
+        }
+
+        fun loadUri(uri: Uri) {
+            val name = displayNameFor(uri)
+            stopAllPlayback()
+            currentIsDemo = false
+            currentDemo = null
+            currentUri = uri
+            currentFile = null
+            currentSongId = null
+            fileName = name
             status = "Decoding…"
             analyzing = true
             segments = emptyList()
-            selectedIndex = -1
             positionMs = 0
             durationMs = 0
             isPlaying = false
-            mediaPlayer?.release()
-            mediaPlayer = null
             worker.execute {
                 try {
                     runOnUiThread { status = "Decoding audio…" }
-                    val decoded = AudioDecoder.decode(ctx, uri)
-                    runOnUiThread { status = "Detecting chords…" }
-                    val found = ChordDetector.analyze(decoded.pcm, decoded.sampleRate)
-                    val mp = MediaPlayer()
-                    mp.setDataSource(ctx, uri)
-                    mp.prepare()
-                    mp.setOnCompletionListener {
-                        runOnUiThread { isPlaying = false; positionMs = durationMs }
-                    }
+                    val decoded = AudioDecoder.decode(context, uri)
+                    runOnUiThread { status = "Detecting chords, key and tempo…" }
+                    val result = ChordDetector.analyzeDetailed(decoded.pcm, decoded.sampleRate)
+                    player.load(context, uri)
                     runOnUiThread {
-                        mediaPlayer = mp
+                        segments = result.segments
+                        keyLabel = result.key
+                        bpm = result.bpm
                         durationMs = (decoded.durationSec * 1000).toLong()
-                        segments = found
                         analyzing = false
-                        status = "Found ${found.count { it.chord != "-" }} chord segments " +
-                            "in ${"%.0f".format(decoded.durationSec)}s of audio. " +
-                            "First-draft analysis — busy mixes may be off."
+                        val chordCount = result.segments.count { it.chord != "-" }
+                        status = "Found $chordCount chord segments in ${ChordDetector.formatTime(decoded.durationSec)} " +
+                            "(key ${result.key}, ${ChordDetector.formatBpm(result.bpm)} BPM). " +
+                            "First-draft analysis — busy mixes may be off. Tap Edit to fix any chord."
                     }
                 } catch (e: Exception) {
                     runOnUiThread {
@@ -158,335 +285,515 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        fun loadFile(file: java.io.File, displayName: String) {
+            stopAllPlayback()
+            currentIsDemo = false
+            currentDemo = null
+            currentUri = null
+            currentFile = file
+            currentSongId = null
+            fileName = displayName
+            status = "Decoding…"
+            analyzing = true
+            segments = emptyList()
+            positionMs = 0
+            durationMs = 0
+            isPlaying = false
+            worker.execute {
+                try {
+                    runOnUiThread { status = "Decoding audio…" }
+                    val decoded = AudioDecoder.decode(context, Uri.fromFile(file))
+                    runOnUiThread { status = "Detecting chords, key and tempo…" }
+                    val result = ChordDetector.analyzeDetailed(decoded.pcm, decoded.sampleRate)
+                    player.loadFile(file)
+                    runOnUiThread {
+                        segments = result.segments
+                        keyLabel = result.key
+                        bpm = result.bpm
+                        durationMs = (decoded.durationSec * 1000).toLong()
+                        analyzing = false
+                        val chordCount = result.segments.count { it.chord != "-" }
+                        status = "Found $chordCount chord segments in ${ChordDetector.formatTime(decoded.durationSec)} " +
+                            "(key ${result.key}, ${ChordDetector.formatBpm(result.bpm)} BPM)."
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        analyzing = false
+                        status = "Could not analyze this file: ${e.message}"
+                    }
+                }
+            }
+        }
+
+        fun loadLibrarySong(song: SavedSong) {
+            if (song.isDemo) {
+                // Rebuild a demo from its saved segments.
+                val demo = DemoSongs.DemoSong(
+                    title = song.title,
+                    description = "Saved demo",
+                    chords = song.segments.map { it.chord },
+                    bpm = if (song.bpm > 0) song.bpm.toInt() else 100,
+                    beatsPerChord = 4,
+                    key = song.key
+                )
+                loadDemo(demo)
+                currentSongId = song.id
+                SongLibrary.touchPlayed(context, song.id)
+                refreshLibrary()
+                return
+            }
+            val file = song.file(context)
+            if (!file.exists()) {
+                status = "Audio file for \"${song.title}\" is missing. Try re-importing it."
+                return
+            }
+            stopAllPlayback()
+            currentIsDemo = false
+            currentDemo = null
+            currentUri = null
+            currentFile = file
+            currentSongId = song.id
+            fileName = song.title
+            segments = song.segments
+            durationMs = (song.durationSec * 1000).toLong()
+            keyLabel = song.key
+            bpm = song.bpm
+            capo = song.capo
+            positionMs = 0
+            player.loadFile(file)
+            status = "Loaded \"${song.title}\" from your Library."
+            SongLibrary.touchPlayed(context, song.id)
+            refreshLibrary()
+        }
+
+        fun saveToLibrary() {
+            if (segments.isEmpty()) {
+                status = "Nothing to save yet — load a song first."
+                return
+            }
+            // If this song is already in the library, update it instead of duplicating.
+            val existingId = currentSongId
+            if (existingId != null) {
+                val existing = SongLibrary.load(context).firstOrNull { it.id == existingId }
+                if (existing != null) {
+                    SongLibrary.updateSong(
+                        context,
+                        existing.copy(segments = segments, key = keyLabel, bpm = bpm, capo = capo)
+                    )
+                    refreshLibrary()
+                    status = "Updated \"${existing.title}\" in your Library."
+                    return
+                }
+            }
+            worker.execute {
+                try {
+                    val (title, artist) = SongLibrary.titleFromFileName(fileName ?: "song")
+                    val saved = when {
+                        currentIsDemo -> {
+                            val demo = currentDemo
+                            SongLibrary.addSong(
+                                context = context,
+                                title = demo?.title ?: title,
+                                artist = "Demo song",
+                                fileName = "",
+                                durationSec = durationMs / 1000.0,
+                                bpm = bpm,
+                                key = keyLabel,
+                                capo = capo,
+                                segments = segments,
+                                isDemo = true
+                            )
+                        }
+                        currentFile != null -> {
+                            // Already an internal file (download or library) — reference it directly.
+                            val internal = SongLibrary.copyFileToInternal(context, currentFile!!, fileName ?: "song.mp3")
+                            SongLibrary.addSong(
+                                context = context,
+                                title = title,
+                                artist = artist,
+                                fileName = internal.name,
+                                durationSec = durationMs / 1000.0,
+                                bpm = bpm,
+                                key = keyLabel,
+                                capo = capo,
+                                segments = segments
+                            )
+                        }
+                        currentUri != null -> {
+                            val internal = SongLibrary.copyUriToInternal(context, currentUri!!, fileName ?: "song.mp3")
+                            SongLibrary.addSong(
+                                context = context,
+                                title = title,
+                                artist = artist,
+                                fileName = internal.name,
+                                durationSec = durationMs / 1000.0,
+                                bpm = bpm,
+                                key = keyLabel,
+                                capo = capo,
+                                segments = segments
+                            )
+                        }
+                        else -> null
+                    }
+                    runOnUiThread {
+                        if (saved != null) {
+                            currentSongId = saved.id
+                            refreshLibrary()
+                            status = "Saved \"${saved.title}\" to your Library."
+                        } else {
+                            status = "Could not save — no audio source found."
+                        }
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread { status = "Could not save to Library: ${e.message}" }
+                }
+            }
+        }
+
         fun togglePlay() {
-            val mp = mediaPlayer ?: return
-            if (mp.isPlaying) {
-                mp.pause()
-                isPlaying = false
+            if (currentIsDemo) {
+                if (isPlaying) {
+                    demoElapsedMs = positionMs
+                    demoPlayer?.stop()
+                    demoPlayer = null
+                    isPlaying = false
+                } else {
+                    // If the demo had finished, restart from the top.
+                    if (positionMs >= durationMs) {
+                        positionMs = 0
+                        demoElapsedMs = 0
+                    }
+                    startDemoFrom(positionMs)
+                }
             } else {
-                mp.start()
-                isPlaying = true
-                startProgressLoop()
+                player.togglePlay()
             }
         }
 
         fun seekTo(ms: Long) {
-            mediaPlayer?.seekTo(ms.toInt())
-            positionMs = ms
+            if (currentIsDemo) {
+                val clamped = ms.coerceIn(0, durationMs)
+                positionMs = clamped
+                demoElapsedMs = clamped
+                if (isPlaying) startDemoFrom(clamped)
+            } else {
+                player.seekTo(ms)
+            }
         }
 
-        val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) loadFile(uri)
+        // File pickers
+        val singlePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) loadUri(uri)
+        }
+        val multiplePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            if (uris.isNotEmpty()) {
+                status = "Importing ${uris.size} file(s) to your Library…"
+                analyzing = true
+                worker.execute {
+                    var savedCount = 0
+                    for (uri in uris) {
+                        try {
+                            val name = displayNameFor(uri)
+                            val decoded = AudioDecoder.decode(context, uri)
+                            val result = ChordDetector.analyzeDetailed(decoded.pcm, decoded.sampleRate)
+                            val internal = SongLibrary.copyUriToInternal(context, uri, name)
+                            val (title, artist) = SongLibrary.titleFromFileName(name)
+                            SongLibrary.addSong(
+                                context = context,
+                                title = title,
+                                artist = artist,
+                                fileName = internal.name,
+                                durationSec = decoded.durationSec,
+                                bpm = result.bpm,
+                                key = result.key,
+                                capo = 0,
+                                segments = result.segments
+                            )
+                            savedCount++
+                        } catch (e: Exception) {
+                            // Skip unreadable files, keep going.
+                        }
+                    }
+                    runOnUiThread {
+                        analyzing = false
+                        refreshLibrary()
+                        status = "Imported $savedCount file(s) to your Library. Open one from the Library tab to play it."
+                    }
+                }
+                // Also load the first file into the player.
+                loadUri(uris.first())
+            }
+        }
+        val chartFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) {
+                worker.execute {
+                    try {
+                        val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.readText() ?: ""
+                        val imported = ChartIO.importText(text)
+                        runOnUiThread {
+                            if (imported.isNotEmpty()) {
+                                segments = imported
+                                durationMs = (imported.last().endSec * 1000).toLong()
+                                status = "Imported ${imported.size} chords from chart file."
+                            } else {
+                                status = "No chords found in that file. Expected lines like \"0.0s C\"."
+                            }
+                        }
+                    } catch (e: Exception) {
+                        runOnUiThread { status = "Could not read chart file: ${e.message}" }
+                    }
+                }
+            }
+        }
+        var exportText by remember { mutableStateOf<String?>(null) }
+        val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+            val text = exportText
+            if (uri != null && text != null) {
+                worker.execute {
+                    try {
+                        context.contentResolver.openOutputStream(uri)?.use { output ->
+                            output.write(text.toByteArray(Charsets.UTF_8))
+                        }
+                        runOnUiThread { status = "Chart exported." }
+                    } catch (e: Exception) {
+                        runOnUiThread { status = "Could not export chart: ${e.message}" }
+                    }
+                }
+            }
+            exportText = null
+        }
+        fun exportCurrentChart() {
+            val title = fileName ?: "Chord chart"
+            exportText = ChartIO.exportText(title, keyLabel, bpm, capo, segments)
+            exportLauncher.launch("${title.replace(Regex("[^A-Za-z0-9]+"), "-")}-chords.txt")
+        }
+        fun exportLibrarySong(song: SavedSong) {
+            exportText = ChartIO.exportText(song)
+            exportLauncher.launch("${song.title.replace(Regex("[^A-Za-z0-9]+"), "-")}-chords.txt")
         }
 
-        val current = currentChord()
+        fun downloadFromUrl(url: String) {
+            val trimmed = url.trim()
+            if (trimmed.isBlank()) return
+            status = "Downloading…"
+            analyzing = true
+            worker.execute {
+                try {
+                    val downloaded = Downloader.downloadToInternal(context, trimmed) { _, _ -> }
+                    runOnUiThread { status = "Downloaded ${downloaded.name} — analyzing…" }
+                    loadFile(downloaded, downloaded.name)
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        analyzing = false
+                        status = "Download failed: ${e.message}"
+                    }
+                }
+            }
+        }
+
+        // Handle "open with Chord Fiddle" intents.
+        LaunchedEffect(initialUri) {
+            if (initialUri != null) loadUri(initialUri)
+        }
+
+        var tab by remember { mutableStateOf("Play") }
+        val tabs = listOf("Play", "Library", "Learn", "Practice", "Tools")
         val scroll = rememberScrollState()
 
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(scroll)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.Top
-        ) {
-            Text("Chord Fiddle", fontSize = 28.sp, fontWeight = FontWeight.Bold)
-            Text("MP3 in — chords out, for guitar and fiddle.", fontSize = 14.sp)
-            Spacer(Modifier.height(12.dp))
+        val tunings = when (instrument) {
+            Instrument.GUITAR -> ChordShapes.GUITAR_TUNINGS
+            Instrument.UKULELE -> ChordShapes.UKULELE_TUNINGS
+            Instrument.MANDOLIN -> ChordShapes.MANDOLIN_TUNINGS
+            Instrument.FIDDLE -> ChordShapes.FIDDLE_TUNINGS
+        }
+        val currentTuning = tunings.getOrNull(tuningIndex)
 
-            // Instrument toggle
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = { instrument = Instrument.GUITAR },
-                    enabled = instrument != Instrument.GUITAR
-                ) { Text("Guitar") }
-                Button(
-                    onClick = { instrument = Instrument.FIDDLE },
-                    enabled = instrument != Instrument.FIDDLE
-                ) { Text("Fiddle") }
-            }
-            Spacer(Modifier.height(12.dp))
-
-            Button(onClick = { picker.launch(arrayOf("audio/*")) }) {
-                Text("Load MP3")
-            }
-            if (fileName != null) {
-                Spacer(Modifier.height(8.dp))
-                Text("File: $fileName", fontSize = 13.sp)
-            }
-            Spacer(Modifier.height(8.dp))
-            Text(status, fontSize = 13.sp)
-            if (analyzing) {
-                Spacer(Modifier.height(8.dp))
-                CircularProgressIndicator()
-            }
-
-            if (segments.isNotEmpty()) {
-                Spacer(Modifier.height(16.dp))
-
-                // Playback controls
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Button(onClick = { togglePlay() }) {
-                        Text(if (isPlaying) "Pause" else "Play")
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Text(
-                        "${positionMs / 1000}s / ${durationMs / 1000}s",
-                        fontSize = 13.sp
-                    )
-                }
-                Slider(
-                    value = positionMs.toFloat(),
-                    onValueChange = { seekTo(it.toLong()) },
-                    valueRange = 0f..durationMs.toFloat().coerceAtLeast(1f),
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                // Current chord, big
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
-                ) {
-                    Column(Modifier.padding(16.dp)) {
-                        Text("Now playing", fontSize = 13.sp)
-                        Text(
-                            current?.chord ?: "—",
-                            fontSize = 56.sp,
-                            fontWeight = FontWeight.Bold
+        val useDark = when (themeSetting) {
+            "Dark" -> true
+            "Light" -> false
+            else -> isSystemInDarkTheme()
+        }
+        MaterialTheme(colorScheme = if (useDark) darkColorScheme() else lightColorScheme()) {
+        Scaffold(
+            bottomBar = {
+                NavigationBar {
+                    for (name in tabs) {
+                        NavigationBarItem(
+                            selected = tab == name,
+                            onClick = { tab = name },
+                            label = { Text(name) }
                         )
-                        if (current != null && current.chord != "-") {
-                            Text(
-                                "Confidence ${"%.0f".format(current.confidence * 100)}%  •  " +
-                                    "${"%.1f".format(current.startSec)}s – ${"%.1f".format(current.endSec)}s",
-                                fontSize = 13.sp
-                            )
-                        }
                     }
                 }
+            }
+        ) { padding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(scroll)
+                    .padding(padding)
+                    .padding(16.dp)
+            ) {
+                Text("Chord Fiddle", fontSize = 28.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+                Text("MP3 in — chords out, for guitar, fiddle, ukulele and mandolin.", fontSize = 14.sp)
                 Spacer(Modifier.height(12.dp))
 
-                // Chord timeline
-                Text("Chord timeline — tap a chord to jump to it", fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.height(6.dp))
-                LazyRow(
-                    modifier = Modifier.height(48.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    itemsIndexed(segments) { index, seg ->
-                        val selected = index == selectedIndex
-                        Box(
-                            modifier = Modifier
-                                .background(
-                                    if (selected) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.surfaceVariant,
-                                    shape = MaterialTheme.shapes.medium
-                                )
-                                .clickable { seekTo((seg.startSec * 1000).toLong()) }
-                                .padding(horizontal = 12.dp, vertical = 8.dp)
-                        ) {
-                            Text(
-                                seg.chord,
-                                color = if (selected) MaterialTheme.colorScheme.onPrimary
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
-                            )
-                        }
-                    }
-                }
-                Spacer(Modifier.height(16.dp))
-
-                // Finger diagram for the current chord
-                if (current != null && current.chord != "-") {
-                    Text(
-                        if (instrument == Instrument.GUITAR) "Guitar — finger placement"
-                        else "Fiddle — 1st position finger placement",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold
+                when (tab) {
+                    "Play" -> PlayTab(
+                        fileName = fileName,
+                        leftHanded = leftHanded,
+                        status = status,
+                        analyzing = analyzing,
+                        segments = segments,
+                        instrument = instrument,
+                        onInstrumentChange = { instrument = it; tuningIndex = 0; saveSettings() },
+                        tuning = currentTuning,
+                        capo = capo,
+                        onCapoChange = { capo = it },
+                        transpose = transpose,
+                        onTransposeChange = { transpose = it },
+                        isPlaying = isPlaying,
+                        positionMs = positionMs,
+                        durationMs = durationMs,
+                        speed = speed,
+                        onSpeedChange = { speed = it; player.setSpeed(it) },
+                        loopEnabled = loopEnabled,
+                        loopStartMs = loopStartMs,
+                        loopEndMs = loopEndMs,
+                        onLoopChange = { enabled, startMs, endMs ->
+                            loopEnabled = enabled
+                            loopStartMs = startMs
+                            loopEndMs = endMs
+                            player.setLoop(enabled, startMs, endMs)
+                        },
+                        keyLabel = keyLabel,
+                        bpm = bpm,
+                        onLoadClick = { singlePicker.launch(arrayOf("audio/*")) },
+                        onLoadMultipleClick = { multiplePicker.launch(arrayOf("audio/*")) },
+                        onDownloadClick = { downloadFromUrl(it) },
+                        onDemoClick = { loadDemo(it) },
+                        onTogglePlay = { togglePlay() },
+                        onSeek = { seekTo(it) },
+                        onSaveToLibrary = { saveToLibrary() },
+                        onExportClick = { exportCurrentChart() },
+                        onEditChord = { index, newChord ->
+                            val updated = segments.toMutableList()
+                            if (index in updated.indices) {
+                                // The Play tab shows chords transposed for display;
+                                // store the raw (untransposed) name.
+                                val typed = newChord.ifBlank { "-" }
+                                val rawChord = if (typed == "-" || transpose == 0) typed
+                                    else MusicTheory.transposeChord(typed, -transpose)
+                                updated[index] = updated[index].copy(chord = rawChord, confidence = 1.0)
+                                segments = updated
+                                status = "Fixed chord at ${"%.1f".format(updated[index].startSec)}s to ${typed}. Save to Library to keep it."
+                            }
+                        },
+                        onHearChord = { ChordSynth.playChord(it, 1.5, strum = true) }
                     )
-                    Spacer(Modifier.height(8.dp))
-                    if (instrument == Instrument.GUITAR) {
-                        GuitarDiagram(chord = current.chord)
-                    } else {
-                        FiddleDiagram(chord = current.chord)
-                    }
-                    if (ChordShapes.GUITAR[current.chord] == null && instrument == Instrument.GUITAR) {
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            "No stored shape for ${current.chord} — showing its chord tones on the fretboard instead.",
-                            fontSize = 12.sp
-                        )
-                    }
+
+                    "Library" -> LibraryTab(
+                        songs = librarySongs,
+                        onPlaySong = { song ->
+                            loadLibrarySong(song)
+                            tab = "Play"
+                        },
+                        onDelete = { song ->
+                            SongLibrary.deleteSong(context, song)
+                            refreshLibrary()
+                        },
+                        onToggleFavorite = { song ->
+                            SongLibrary.updateSong(context, song.copy(favorite = !song.favorite))
+                            refreshLibrary()
+                        },
+                        onRename = { song, newTitle ->
+                            SongLibrary.updateSong(context, song.copy(title = newTitle))
+                            refreshLibrary()
+                        },
+                        onExport = { exportLibrarySong(it) },
+                        onLoadClick = { singlePicker.launch(arrayOf("audio/*")) },
+                        onDemoClick = { loadDemo(it); tab = "Play" }
+                    )
+
+                    "Learn" -> LearnTab(
+                        instrument = instrument,
+                        leftHanded = leftHanded,
+                        onHearChord = { ChordSynth.playChord(it, 1.5, strum = true) },
+                        onPlayProgression = { chords, progBpm, beats ->
+                            learnPlayer?.stop()
+                            learnPlaying = true
+                            learnPlayer = ChordSynth.playProgression(chords, progBpm, beats) { _, chord ->
+                                learnChord = chord
+                            }
+                        },
+                        onStopProgression = {
+                            learnPlayer?.stop()
+                            learnPlayer = null
+                            learnPlaying = false
+                            learnChord = null
+                        },
+                        progressionPlaying = learnPlaying,
+                        progressionChord = learnChord,
+                        checkedLessons = checkedLessons,
+                        onToggleLessonStep = { lessonId, stepIndex ->
+                            val key = "$lessonId-$stepIndex"
+                            checkedLessons = if (checkedLessons.contains(key)) checkedLessons - key else checkedLessons + key
+                            saveSettings()
+                        }
+                    )
+
+                    "Practice" -> PracticeTab(
+                        instrument = instrument,
+                        leftHanded = leftHanded,
+                        onHearChord = { ChordSynth.playChord(it, 1.5, strum = true) },
+                        hasSong = segments.isNotEmpty(),
+                        speed = speed,
+                        onSpeedChange = { speed = it; player.setSpeed(it) },
+                        onGoToPlay = { tab = "Play" }
+                    )
+
+                    "Tools" -> ToolsTab(
+                        instrument = instrument,
+                        leftHanded = leftHanded,
+                        onInstrumentChange = { instrument = it; tuningIndex = 0; saveSettings() },
+                        tuningIndex = tuningIndex,
+                        onTuningChange = { tuningIndex = it; saveSettings() },
+                        onLeftHandedChange = { leftHanded = it; saveSettings() },
+                        darkTheme = themeSetting,
+                        onDarkThemeChange = { themeSetting = it; saveSettings() },
+                        micPermissionGranted = micGranted,
+                        onRequestMicPermission = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                        hasSong = segments.isNotEmpty(),
+                        segments = segments,
+                        onTransposeAll = { delta ->
+                            segments = segments.map { it.copy(chord = MusicTheory.transposeChord(it.chord, delta)) }
+                            status = "Transposed all chords by ${if (delta > 0) "+" else ""}$delta semitone(s)."
+                        },
+                        onImportChartText = { text ->
+                            val imported = ChartIO.importText(text)
+                            if (imported.isNotEmpty()) {
+                                segments = imported
+                                durationMs = (imported.last().endSec * 1000).toLong()
+                                status = "Imported ${imported.size} chords from text."
+                            } else {
+                                status = "No chords found. Expected lines like \"0.0s C\"."
+                            }
+                        },
+                        onExportChart = { exportCurrentChart() },
+                        onImportChartFile = { chartFilePicker.launch(arrayOf("text/*", "application/json", "*/*")) },
+                        onClearLibrary = {
+                            for (song in librarySongs) {
+                                if (!song.isDemo && song.fileName.isNotBlank()) {
+                                    try { song.file(context).delete() } catch (e: Exception) { }
+                                }
+                            }
+                            SongLibrary.save(context, emptyList())
+                            refreshLibrary()
+                        }
+                    )
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun GuitarDiagram(chord: String) {
-    val shape = ChordShapes.GUITAR[chord]
-    val fallback = if (shape == null) ChordShapes.fallbackFretboard(chord) else null
-    // Fret range: start at 1 for open shapes, at the lowest fretted fret otherwise.
-    val fretted = shape?.frets?.filter { it > 0 } ?: fallback?.map { it.second }?.filter { it > 0 } ?: emptyList()
-    val startFret = if (fretted.isEmpty() || fretted.min() <= 1) 1 else fretted.min()
-    Canvas(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(220.dp)
-            .background(Color(0xFFFAF6EF))
-    ) {
-        val w = size.width
-        val h = size.height
-        val left = 44f
-        val top = 34f
-        val boardW = w - left - 16f
-        val boardH = h - top - 16f
-        val fretsShown = 5
-        val fretW = boardW / fretsShown
-        val stringGap = boardH / 5f
-        val dotR = 15f
-        val nutX = left
-
-        // Fret number label
-        drawText(this, "$startFret", nutX - 26f, top + 14f, 26f, Color.DarkGray)
-        // Frets
-        for (f in 0..fretsShown) {
-            val x = nutX + f * fretW
-            drawLine(
-                Color.Black,
-                Offset(x, top),
-                Offset(x, top + boardH),
-                strokeWidth = if (f == 0 && startFret == 1) 7f else 2f
-            )
         }
-        // Strings (low E at top)
-        val stringNames = arrayOf("E", "A", "D", "G", "B", "e")
-        for (s in 0 until 6) {
-            val y = top + s * stringGap
-            drawLine(Color.Gray, Offset(nutX, y), Offset(nutX + boardW, y), strokeWidth = 2f)
-            drawText(this, stringNames[s], 10f, y + 8f, 26f, Color.DarkGray)
-        }
-        // Dots
-        fun drawDot(string: Int, fret: Int, label: String?) {
-            val y = top + string * stringGap
-            if (fret == 0) {
-                drawText(this, "o", nutX - 22f, y + 8f, 26f, Color.Black)
-                return
-            }
-            val x = nutX + (fret - startFret + 0.5f) * fretW
-            drawCircle(Color(0xFF1B5E20), dotR, Offset(x, y))
-            if (label != null) drawText(this, label, x, y + 8f, 24f, Color.White, centered = true)
-        }
-        if (shape != null) {
-            // Barre: finger 1 on 3+ strings at the same fret -> draw a bar.
-            val fingerOneFrets = (0 until 6).mapNotNull { i ->
-                val f = shape.frets[i]
-                if (shape.fingers?.get(i) == 1 && f > 0) f else null
-            }
-            val barreFret = fingerOneFrets.groupingBy { it }.eachCount()
-                .entries.firstOrNull { it.value >= 3 }?.key
-            for (s in 0 until 6) {
-                val fret = shape.frets[s]
-                if (fret == -1) {
-                    drawText(this, "x", nutX - 22f, top + s * stringGap + 8f, 26f, Color.Black)
-                } else if (barreFret != null && fret == barreFret && shape.fingers?.get(s) == 1) {
-                    // drawn once below
-                } else {
-                    drawDot(s, fret, shape.fingers?.get(s)?.takeIf { it > 0 }?.toString())
-                }
-            }
-            if (barreFret != null) {
-                val barred = (0 until 6).filter { shape.frets[it] == barreFret && shape.fingers?.get(it) == 1 }
-                val y0 = top + barred.min() * stringGap
-                val y1 = top + barred.max() * stringGap
-                val x = nutX + (barreFret - startFret + 0.5f) * fretW
-                drawLine(Color(0xFF1B5E20), Offset(x, y0), Offset(x, y1), strokeWidth = dotR * 2)
-                drawText(this, "1", x, y0 + 8f, 24f, Color.White, centered = true)
-            }
-        } else if (fallback != null) {
-            for ((string, fret, note) in fallback) {
-                drawDot(string, fret, note)
-            }
-        }
-    }
-}
-
-@Composable
-private fun FiddleDiagram(chord: String) {
-    val notes = ChordShapes.fiddlePositions(chord)
-    Canvas(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(220.dp)
-            .background(Color(0xFFFAF6EF))
-    ) {
-        val w = size.width
-        val h = size.height
-        val left = 44f
-        val top = 34f
-        val boardW = w - left - 16f
-        val boardH = h - top - 40f
-        val stringGap = boardH / 3f
-        val semitoneW = boardW / 8f // show 0..7 semitones (open to 4th finger)
-        val dotR = 15f
-
-        // Finger position guide lines (semitones 2, 4, 5, 7)
-        for (semi in intArrayOf(2, 4, 5, 7)) {
-            val x = left + semi * semitoneW
-            drawLine(Color(0xFFBBBBBB), Offset(x, top), Offset(x, top + boardH), strokeWidth = 1f)
-        }
-        // Nut
-        drawLine(Color.Black, Offset(left, top), Offset(left, top + boardH), strokeWidth = 7f)
-        // Strings
-        for (s in 0 until 4) {
-            val y = top + s * stringGap
-            drawLine(Color.Gray, Offset(left, y), Offset(left + boardW, y), strokeWidth = 2f)
-            drawText(this, ChordShapes.FIDDLE_STRINGS[s], 10f, y + 8f, 26f, Color.DarkGray)
-        }
-        // Finger labels above the board
-        drawText(this, "open", left + 2f, top - 10f, 22f, Color.DarkGray)
-        drawText(this, "1st", left + 2 * semitoneW, top - 10f, 22f, Color.DarkGray, centered = true)
-        drawText(this, "2nd", left + 4 * semitoneW, top - 10f, 22f, Color.DarkGray, centered = true)
-        drawText(this, "3rd", left + 5 * semitoneW, top - 10f, 22f, Color.DarkGray, centered = true)
-        drawText(this, "4th", left + 7 * semitoneW, top - 10f, 22f, Color.DarkGray, centered = true)
-
-        val offsets = intArrayOf(0, 2, 4, 5, 7)
-        for (note in notes) {
-            val y = top + note.string * stringGap
-            val semi = offsets[note.finger]
-            val x = if (note.finger == 0) left - 22f else left + semi * semitoneW
-            if (note.finger == 0) {
-                drawText(this, "o", x, y + 8f, 26f, Color.Black)
-            } else {
-                drawCircle(Color(0xFF1B5E20), dotR, Offset(x, y))
-                drawText(this, note.finger.toString(), x, y + 8f, 24f, Color.White, centered = true)
-            }
-            // Note name under the string
-            drawText(this, note.name, x, top + boardH + 26f, 24f, Color.Black, centered = true)
-        }
-        if (notes.isEmpty()) {
-            drawText(this, "No 1st-position notes for $chord", left, top + boardH / 2, 26f, Color.DarkGray)
-        }
-    }
-}
-
-private fun drawText(
-    scope: DrawScope,
-    text: String,
-    x: Float,
-    y: Float,
-    sizeSp: Float,
-    color: Color,
-    centered: Boolean = false
-) {
-    scope.drawIntoCanvas { canvas ->
-        val paint = android.graphics.Paint().apply {
-            this.color = color.toArgb()
-            textSize = sizeSp * 2f
-            isAntiAlias = true
-            textAlign = if (centered) android.graphics.Paint.Align.CENTER
-            else android.graphics.Paint.Align.LEFT
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-        }
-        canvas.nativeCanvas.drawText(text, x, y, paint)
     }
 }
